@@ -1,6 +1,6 @@
 // The stackup view (KV14): layer order, materials, thicknesses and net classes.
 
-import { textOf, type Bridge } from "../bridge";
+import { projectArgs, textOf, type Bridge } from "../bridge";
 import { button, followRevisions, Frame, h } from "../ui";
 
 interface StackupLayer {
@@ -76,7 +76,7 @@ export async function stackupView(bridge: Bridge, root: HTMLElement, project: Re
     };
 
     const load = async () => {
-        data = await bridge.callData<StackupData>("view_data_stackup", project);
+        data = await bridge.callData<StackupData>("view_data_stackup", projectArgs(project));
         shown = data.revision;
         edits = new Map();
         save.disabled = true;

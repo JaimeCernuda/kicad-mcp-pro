@@ -1,6 +1,6 @@
 // The BOM view (KV12): rows with sourcing and key specs; every operation is a server tool.
 
-import { textOf, textResult, type Bridge } from "../bridge";
+import { projectArgs, textOf, textResult, type Bridge } from "../bridge";
 import { button, followRevisions, Frame, h, SELECT_SCHEMA, sharedTarget } from "../ui";
 
 export interface SpecCell {
@@ -178,7 +178,7 @@ export async function bomView(bridge: Bridge, root: HTMLElement, project: Record
     };
 
     const load = async () => {
-        data = await bridge.callData<BomData>("view_data_bom", { ...project, quantity: Number(quantity.value) || 1 });
+        data = await bridge.callData<BomData>("view_data_bom", { ...projectArgs(project), quantity: Number(quantity.value) || 1 });
         shown = data.revision;
         const known = new Set(data.rows.flatMap((row) => row.references));
         selected = new Set([...selected].filter((ref) => known.has(ref)));

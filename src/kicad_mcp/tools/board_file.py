@@ -15,6 +15,40 @@ from ..utils.sexpr import _extract_block
 BOARD_FILE_VERSION = GENERATED_SEXPR_DIALECT_VERSION
 FLOAT_PATTERN = r"-?\d+(?:\.\d+)?"
 STRING_PATTERN = r'"((?:\\.|[^"\\])*)"'
+# A net as a board file gives it. KiCad 9 and earlier declare a numbered table,
+# ``(net 3 "GND")``, that copper items cite by number, ``(net 3)``; KiCad 10 drops the
+# table and names the net on every pad and copper item, ``(net "GND")``.
+_NET_NAMED_RE = re.compile(rf"\(net\s+(?:(\d+)\s+)?{STRING_PATTERN}\)")
+_NET_ITEM_RE = re.compile(rf"\(net\s+(?:(\d+)\s*)?(?:{STRING_PATTERN})?\s*\)")
+
+
+def board_net_names(content: str) -> dict[str, int | None]:
+    """Every named net in a board file, with its number when the file gives one."""
+    nets: dict[str, int | None] = {}
+    for match in _NET_NAMED_RE.finditer(content):
+        name = match.group(2)
+        if not name:
+            continue
+        code = int(match.group(1)) if match.group(1) else None
+        if nets.get(name) is None:
+            nets[name] = code
+    return nets
+
+
+def board_item_net(block: str, numbered: dict[str, str]) -> str | None:
+    """The net of a copper item block, by name or through the numbered table.
+
+    ``numbered`` maps a net number (as text) to its name. A number the table lacks reads
+    ``net-N``; an item with no net reads ``None``.
+    """
+    match = _NET_ITEM_RE.search(block)
+    if match is None:
+        return None
+    if match.group(2):
+        return match.group(2)
+    if match.group(1) is not None:
+        return numbered.get(match.group(1), f"net-{match.group(1)}")
+    return None
 
 
 def _consume_quoted_board_character(char: str, escaped: bool) -> tuple[bool, bool]:

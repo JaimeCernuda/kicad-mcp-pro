@@ -133,6 +133,8 @@ from .board_file import (
     _parse_board_footprint_blocks,
     _placement_boxes_overlap,
     _validate_board_text,
+    board_item_net,
+    board_net_names,
 )
 from .export_support import _run_cli, _run_cli_variants
 from .metadata import headless_compatible, requires_kicad_running
@@ -148,7 +150,6 @@ _MANUAL_BOARD_RELOAD_MESSAGE = "The PCB file was updated. Reload it manually in 
 _NOT_CONFIGURED_LABEL = "(not configured)"
 _UNKNOWN_LABEL = "(unknown)"
 _NONE_LABEL = "(none)"
-_NET_NUMBER_PATTERN = r"\(net\s+(\d+)\)"
 _PCB_BLOCKS_STATE_FILENAME = "pcb_blocks.json"
 STRING_PATTERN = r'"((?:\\.|[^"\\])*)"'
 FLOAT_PATTERN = r"-?\d+(?:\.\d+)?"
@@ -1363,10 +1364,10 @@ def _board_file_nets(content: str) -> dict[str, str]:
     for match in re.finditer(rf"(?m)^\s*\(net\s+(\d+)\s+{STRING_PATTERN}\)", content):
         if match.group(2):
             nets[match.group(1)] = match.group(2)
-    for footprint in _parse_board_footprint_blocks(content).values():
-        for net_name in cast(list[str], footprint.get("net_names", [])):
-            if net_name and net_name not in nets.values():
-                nets[str(len(nets) + 1)] = net_name
+    # KiCad 10 has no numbered table: its nets are named on pads and copper items.
+    for net_name in board_net_names(content):
+        if net_name not in nets.values():
+            nets[str(len(nets) + 1)] = net_name
     return nets
 
 
@@ -1378,7 +1379,7 @@ def _board_file_segments(content: str) -> list[dict[str, object]]:
         end = re.search(rf"\(end\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)", block)
         layer = re.search(r'\(layer\s+"([^"]+)"\)', block)
         width = re.search(rf"\(width\s+({FLOAT_PATTERN})\)", block)
-        net = re.search(_NET_NUMBER_PATTERN, block)
+        net = board_item_net(block, net_names)
         segments.append(
             {
                 "index": index,
@@ -1386,9 +1387,7 @@ def _board_file_segments(content: str) -> list[dict[str, object]]:
                 "end": (float(end.group(1)), float(end.group(2))) if end else None,
                 "layer": layer.group(1) if layer else _UNKNOWN_LABEL,
                 "width_mm": float(width.group(1)) if width else None,
-                "net": net_names.get(net.group(1), f"net-{net.group(1)}")
-                if net is not None
-                else _NONE_LABEL,
+                "net": net if net is not None else _NONE_LABEL,
             }
         )
     return segments
@@ -1406,7 +1405,7 @@ def _board_file_vias(content: str) -> list[dict[str, object]]:
         size = re.search(rf"\(size\s+({FLOAT_PATTERN})\)", block)
         drill = re.search(rf"\(drill\s+({FLOAT_PATTERN})\)", block)
         layers = _LAYERS_BLOCK_RE.search(block)
-        net = re.search(_NET_NUMBER_PATTERN, block)
+        net = board_item_net(block, net_names)
         via_type_match = re.match(r"\(via\s+([A-Za-z_-]+)", block.strip())
         via_type = via_type_match.group(1) if via_type_match is not None else "through"
         vias.append(
@@ -1418,9 +1417,7 @@ def _board_file_vias(content: str) -> list[dict[str, object]]:
                 "diameter_mm": float(size.group(1)) if size else None,
                 "drill_mm": float(drill.group(1)) if drill else None,
                 "layers": _quoted_values(layers.group(1)) if layers else [],
-                "net": net_names.get(net.group(1), f"net-{net.group(1)}")
-                if net is not None
-                else _NONE_LABEL,
+                "net": net if net is not None else _NONE_LABEL,
                 "type": via_type,
             }
         )
@@ -1433,7 +1430,7 @@ def _board_file_zones(content: str) -> list[dict[str, object]]:
     for index, block in enumerate(_iter_blocks(content, "zone"), start=1):
         name = re.search(rf"\(name\s+{STRING_PATTERN}\)", block)
         net_name = re.search(rf"\(net_name\s+{STRING_PATTERN}\)", block)
-        net = re.search(_NET_NUMBER_PATTERN, block)
+        net = board_item_net(block, net_names)
         layer = re.search(rf"\(layer\s+{STRING_PATTERN}\)", block)
         layers_match = _LAYERS_BLOCK_RE.search(block)
         layers = _quoted_values(layers_match.group(1)) if layers_match else []
@@ -1442,7 +1439,7 @@ def _board_file_zones(content: str) -> list[dict[str, object]]:
         if net_name is not None:
             zone_net = net_name.group(1)
         elif net is not None:
-            zone_net = net_names.get(net.group(1), f"net-{net.group(1)}")
+            zone_net = net
         else:
             zone_net = _NONE_LABEL
         zones.append(

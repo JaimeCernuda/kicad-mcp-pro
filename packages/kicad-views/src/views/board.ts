@@ -1,6 +1,6 @@
 // The board view (KV10): ecad-viewer draws the board; every operation is a server tool.
 
-import { textOf, textResult, type Bridge, type ToolResult } from "../bridge";
+import { projectArgs, textOf, textResult, type Bridge, type ToolResult } from "../bridge";
 import { button, dataUrlToBase64, ecadElement, followRevisions, Frame, h, SELECT_SCHEMA, sharedTarget, waitForViewer } from "../ui";
 import { regionOnBoard, type Rect } from "./region";
 
@@ -193,7 +193,7 @@ export async function boardView(bridge: Bridge, root: HTMLElement, project: Reco
         waitForViewer(() => (target?.board_viewer?.board ? target.board_viewer : undefined), "board", frame, target);
 
     const load = async (keepCamera: boolean) => {
-        const data = await bridge.callData<BoardData>("view_data_board", project);
+        const data = await bridge.callData<BoardData>("view_data_board", projectArgs(project));
         const camera = keepCamera && viewer?.viewport?.camera;
         const saved = camera ? { center: camera.center.copy?.() ?? camera.center, zoom: camera.zoom } : null;
         const next = ecadElement("ecad-viewer", { style: "position:absolute;inset:0;height:auto;max-height:none;aspect-ratio:auto" });
@@ -593,7 +593,7 @@ export async function boardView(bridge: Bridge, root: HTMLElement, project: Reco
         }
         glbBusy = true;
         try {
-            const data = await bridge.callData<{ glb_base64: string }>("view_data_glb", project);
+            const data = await bridge.callData<{ glb_base64: string }>("view_data_glb", projectArgs(project));
             glb = base64Bytes(data.glb_base64).buffer;
             const url = modelUrl(glb);
             releaseModel(elementGlbUrl);

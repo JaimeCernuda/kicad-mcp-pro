@@ -11,6 +11,9 @@ export const PROTOCOL = "2026-01-26";
 /** After this long a view says it is still waiting (it never gives up on its own). */
 export const SAY_WAITING_AFTER_MS = 3_000;
 
+/** How long a frame waits for a host that granted fullscreen to switch it before loading. */
+export const FULLSCREEN_SETTLE_MS = 1_500;
+
 export interface ToolContent {
     type: string;
     text?: string;
@@ -173,9 +176,20 @@ export class Bridge {
 
     async requestFullscreen(): Promise<void> {
         const modes = (this.hostContext.availableDisplayModes as string[] | undefined) ?? [];
-        if (modes.includes("fullscreen") && this.hostContext.displayMode !== "fullscreen") {
-            await this.request("ui/request-display-mode", { mode: "fullscreen" }).catch(() => undefined);
-        }
+        if (!modes.includes("fullscreen") || this.hostContext.displayMode === "fullscreen") return;
+        const answer = await this.request<{ mode?: string }>("ui/request-display-mode", { mode: "fullscreen" }).catch(
+            () => undefined,
+        );
+        if (answer?.mode !== "fullscreen" || this.hostContext.displayMode === "fullscreen") return;
+        // A host either switches this frame, saying so in host-context-changed, or opens the
+        // view in a new frame and removes this one (CLIO moves it to a tab). Wait for the
+        // switch so a frame that is going away does not load the view as well.
+        await new Promise<void>((resolve) => {
+            this.on("ui/notifications/host-context-changed", (params) => {
+                if (params.displayMode === "fullscreen") resolve();
+            });
+            window.setTimeout(resolve, FULLSCREEN_SETTLE_MS);
+        });
     }
 
     toolsChanged(): void {
@@ -253,6 +267,14 @@ export class Bridge {
         }
         if (method) this.#emit(method, params);
     }
+}
+
+/**
+ * The project a view's data calls name. The opening call's arguments also hold the view's
+ * own (focus, layers, mode…), which the data tools do not take and refuse.
+ */
+export function projectArgs(args: Record<string, unknown>): { project?: string } {
+    return typeof args.project === "string" && args.project ? { project: args.project } : {};
 }
 
 export function textOf(result: ToolResult | null | undefined): string {
