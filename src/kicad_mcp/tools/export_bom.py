@@ -10,13 +10,14 @@ from typing import Protocol
 
 from mcp.server.mcpserver import MCPServer as FastMCP
 
+from ..models.export import BomFormat
 from .metadata import headless_compatible
 
 
 class BomService(Protocol):
     """Minimal service contract required by the BOM adapter."""
 
-    def export(self, format: str = "csv", variant_name: str | None = None) -> str: ...
+    def export(self, format: BomFormat = "csv", variant_name: str | None = None) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,6 @@ def register(mcp: FastMCP, dependencies: ExportBomDependencies) -> None:
 
     @mcp.tool()
     @headless_compatible
-    def export_bom(format: str = "csv") -> str:
+    def export_bom(format: BomFormat = "csv") -> str:
         """Export a bill of materials."""
         return add_low_level_notice(service.export(format))

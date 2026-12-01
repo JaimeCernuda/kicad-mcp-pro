@@ -10,13 +10,14 @@ from typing import Protocol
 
 from mcp.server.mcpserver import MCPServer as FastMCP
 
+from ..models.export import NetlistFormat
 from .metadata import headless_compatible
 
 
 class NetlistService(Protocol):
     """Minimal service contract required by the netlist adapter."""
 
-    def export(self, format_name: str = "kicad") -> str: ...
+    def export(self, format_name: NetlistFormat = "kicad") -> str: ...
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,7 @@ def register(mcp: FastMCP, dependencies: ExportNetlistDependencies) -> None:
 
     @mcp.tool()
     @headless_compatible
-    def export_netlist(format: str = "kicad") -> str:
+    def export_netlist(format: NetlistFormat = "kicad") -> str:
         """Export a KiCad schematic netlist."""
         return add_low_level_notice(service.export(format))
 

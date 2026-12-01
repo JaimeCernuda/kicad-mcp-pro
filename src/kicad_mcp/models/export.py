@@ -6,6 +6,11 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+# The values each export takes, shared by its input model and its tool parameter so the
+# tool's published schema names them.
+BomFormat = Literal["csv", "xml"]
+NetlistFormat = Literal["kicad", "spice", "cadstar", "orcadpcb2"]
+
 
 class ExportGerberInput(BaseModel):
     """Gerber export options."""
@@ -17,13 +22,13 @@ class ExportGerberInput(BaseModel):
 class ExportBOMInput(BaseModel):
     """BOM export options."""
 
-    format: Literal["csv", "xml"] = "csv"
+    format: BomFormat = "csv"
 
 
 class ExportNetlistInput(BaseModel):
     """Netlist export options."""
 
-    format: Literal["kicad", "spice", "cadstar", "orcadpcb2"] = "kicad"
+    format: NetlistFormat = "kicad"
 
 
 class ExportPdfInput(BaseModel):
