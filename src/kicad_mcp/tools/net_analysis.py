@@ -8,6 +8,8 @@ FAZ 6.3 — pcb_export_stats
 from __future__ import annotations
 
 import json
+import math
+import re
 from typing import Any, cast
 
 from mcp.server.mcpserver import MCPServer as FastMCP
@@ -24,6 +26,14 @@ from ..pcb.board_access import (
 )
 from ..pcb.pad_mapping import MappedPad, footprint_pads, map_pads_to_footprints
 from ..utils.units import nm_to_mm
+from .board_file import (
+    FLOAT_PATTERN,
+    _iter_blocks,
+    _normalize_board_content,
+    _parse_board_footprint_blocks,
+    board_item_net,
+    board_net_names,
+)
 from .export_support import _get_pcb_file
 from .metadata import headless_compatible
 
@@ -102,21 +112,75 @@ def _collect_nets_from_board() -> list[dict[str, Any]]:
     return result
 
 
-def _collect_nets_from_file() -> list[dict[str, Any]]:
-    """Collect net data by parsing the PCB file as S-expression text."""
-    from .board_file import _normalize_board_content
+def _arc_length_mm(
+    start: tuple[float, float], mid: tuple[float, float], end: tuple[float, float]
+) -> float:
+    """Length of the arc through ``start``, ``mid`` and ``end`` (a chord when collinear)."""
+    (ax, ay), (bx, by), (cx, cy) = start, mid, end
+    denominator = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if abs(denominator) < 1e-12:
+        return math.dist(start, mid) + math.dist(mid, end)
+    a2, b2, c2 = ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy
+    ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / denominator
+    uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / denominator
 
+    def angle(point: tuple[float, float]) -> float:
+        return math.atan2(point[1] - uy, point[0] - ux)
+
+    to_end = (angle(end) - angle(start)) % math.tau
+    to_mid = (angle(mid) - angle(start)) % math.tau
+    sweep = to_end if to_mid <= to_end else math.tau - to_end
+    return math.dist((ux, uy), start) * sweep
+
+
+def _file_point(block: str, key: str) -> tuple[float, float] | None:
+    match = re.search(rf"\({key}\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)", block)
+    return (float(match.group(1)), float(match.group(2))) if match else None
+
+
+def _collect_nets_from_file() -> list[dict[str, Any]]:
+    """Collect net data by parsing the PCB file as S-expression text.
+
+    Reads both net dialects (see ``board_net_names``) and measures each net's tracks,
+    vias and pads as the live board path does.
+    """
     content = _normalize_board_content(_get_pcb_file().read_text(encoding="utf-8", errors="ignore"))
-    nets: list[dict[str, Any]] = []
-    seen_codes: set[int] = set()
-    for match in __import__("re").finditer(r'\(net\s+(\d+)\s+"((?:\\.|[^"\\])*)"', content):
-        code = int(match.group(1))
-        name = match.group(2)
-        if code in seen_codes:
-            continue
-        seen_codes.add(code)
-        nets.append({"code": code, "name": name, "class_name": ""})
-    return nets
+    declared = board_net_names(content)
+    numbered = {str(code): name for name, code in declared.items() if code is not None}
+    stats: dict[str, dict[str, float]] = {
+        name: {"track_count": 0, "via_count": 0, "pad_count": 0, "length": 0.0} for name in declared
+    }
+    for kind in ("segment", "arc"):
+        for block in _iter_blocks(content, kind):
+            net = board_item_net(block, numbered)
+            start, end = _file_point(block, "start"), _file_point(block, "end")
+            if net not in stats or start is None or end is None:
+                continue
+            stats[net]["track_count"] += 1
+            mid = _file_point(block, "mid") if kind == "arc" else None
+            stats[net]["length"] += (
+                _arc_length_mm(start, mid, end) if mid is not None else math.dist(start, end)
+            )
+    for block in _iter_blocks(content, "via"):
+        net = board_item_net(block, numbered)
+        if net in stats:
+            stats[net]["via_count"] += 1
+    for footprint in _parse_board_footprint_blocks(content).values():
+        for net in cast(dict[str, str], footprint.get("pad_nets", {})).values():
+            if net in stats:
+                stats[net]["pad_count"] += 1
+    return [
+        {
+            "code": code,
+            "name": name,
+            "class_name": "",
+            "track_count": int(stats[name]["track_count"]),
+            "via_count": int(stats[name]["via_count"]),
+            "pad_count": int(stats[name]["pad_count"]),
+            "total_track_length_mm": round(stats[name]["length"], 4),
+        }
+        for name, code in declared.items()
+    ]
 
 
 def _nets() -> list[dict[str, Any]]:
@@ -128,8 +192,6 @@ def _nets() -> list[dict[str, Any]]:
 
 def _file_pad_details(net_name: str) -> list[dict[str, object]]:
     """Return footprint pad details from balanced PCB S-expression blocks."""
-    from .board_file import _normalize_board_content, _parse_board_footprint_blocks
-
     content = _normalize_board_content(_get_pcb_file().read_text(encoding="utf-8", errors="ignore"))
     footprints = _parse_board_footprint_blocks(content)
     details: list[dict[str, object]] = []
@@ -201,7 +263,8 @@ def register(mcp: FastMCP) -> None:
         if not matches:
             available = ", ".join(sorted({n.get("name", "") for n in nets[:100]}))
             raise ToolFailedError(
-                f"Net '{net_name}' was not found in the PCB. Sample nets: {available}"
+                f"Net '{net_name}' was not found in the PCB. Sample nets: "
+                f"{available or '(the board names no nets)'}"
             )
 
         net = matches[0]

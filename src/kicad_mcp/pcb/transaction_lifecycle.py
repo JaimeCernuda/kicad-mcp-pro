@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from ..errors import ToolFailedError
+from ..errors import ToolFailedError, ToolValidationError
 from ..ipc.command_queue import AmbiguousMutationError
 from .live_edit_evidence import (
     LiveBoardIdentity,
@@ -35,23 +36,45 @@ class RunMutation(Protocol):
 
 type GetBoard = Callable[[], Board]
 type ConnectionErrors = tuple[type[Exception], ...]
-type PostconditionVerifier[T] = Callable[[Board, T], bool]
+# A verifier re-reads the live board. A string result means verified, stating what KiCad holds.
+type PostconditionVerifier[T] = Callable[[Board, T], bool | str]
+
+
+class PostconditionMismatchError(Exception):
+    """The re-read board is known and differs from the request; the message states how."""
+
+
+class PublishedMismatchError(ToolFailedError):
+    """The edit is on the board and saved, but KiCad holds something other than requested."""
+
+    hint = (
+        "The edit is already on the board. Keep it, or make a further edit to change it; "
+        "repeating the same request adds another item."
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class _PendingVerification:
     mutation_id: str
     operation: str
-    verify: Callable[[Board], bool]
+    verify: Callable[[Board], bool | str]
 
 
 def _default_connection_epoch() -> object:
     return 0
 
 
+_RECOVERY_STEP = (
+    "Use KiCad Undo once to restore the operation, then call kicad_set_project on this "
+    "project: reselecting it clears this session's recovery state and drops this session's "
+    "own open KiCad commit, if any. Other sessions' commits are left as they are."
+)
+
 _AMBIGUOUS_TRANSACTION_MESSAGE = (
     "Transaction state is ambiguous after an IPC failure; reconcile the active KiCad board "
-    "before starting, committing, or discarding another native-live transaction."
+    "before starting, committing, or discarding another native-live transaction. Calling "
+    "kicad_set_project on this project clears this session's state and drops this session's "
+    "own open KiCad commit, if any; other sessions' commits are left as they are."
 )
 
 
@@ -78,13 +101,50 @@ def live_board_identity(board: Board) -> LiveBoardIdentity:
 
 
 @dataclass
+class SharedBoard:
+    """What every caller's edit group on the board shares.
+
+    One lock orders every change to the board, live or file-level, so a file edit never reads
+    the board, waits for another caller's live edit and save, and then writes over it. Each
+    caller's group is registered here, so a change by one caller is known to the others.
+    """
+
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    groups: dict[str, PcbTransactionLifecycleService] = field(
+        default_factory=lambda: dict[str, PcbTransactionLifecycleService]()
+    )
+
+    def open_groups(self, owner: PcbTransactionLifecycleService | None) -> tuple[bool, list[str]]:
+        """Whether ``owner`` has an open group, and which other callers have one."""
+        with self.lock:
+            own = False
+            others: list[str] = []
+            for caller, service in self.groups.items():
+                if service.has_open_group:
+                    if service is owner:
+                        own = True
+                    else:
+                        others.append(caller)
+            return own, others
+
+    def changed_by(self, source: PcbTransactionLifecycleService) -> None:
+        """Record that ``source`` changed the board under every other caller's open group."""
+        with self.lock:
+            for service in self.groups.values():
+                if service is not source and service.has_open_group:
+                    service.note_change_by_another_caller()
+
+
+@dataclass
 class PcbTransactionLifecycleService:
-    """Own one board-bound native-live transaction and its verification evidence."""
+    """Own one caller's board-bound native-live transaction and its verification evidence."""
 
     get_board: GetBoard
     run_mutation: RunMutation
     connection_errors: ConnectionErrors
     get_connection_epoch: Callable[[], object] = _default_connection_epoch
+    shared: SharedBoard = field(default_factory=SharedBoard, repr=False)
+    _changed_by_others: bool = field(default=False, init=False, repr=False)
     _commit_handle: object | None = field(default=None, init=False, repr=False)
     _active_identity: LiveBoardIdentity | None = field(default=None, init=False, repr=False)
     _pre_state_digest: str | None = field(default=None, init=False, repr=False)
@@ -96,7 +156,23 @@ class PcbTransactionLifecycleService:
     )
     _recovery_required: bool = field(default=False, init=False, repr=False)
     _last_evidence: LiveEditEvidence | None = field(default=None, init=False, repr=False)
-    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+
+    @property
+    def _lock(self) -> threading.RLock:
+        return self.shared.lock
+
+    @property
+    def has_open_group(self) -> bool:
+        """Whether this caller has a KiCad commit open."""
+        return self._commit_handle is not None
+
+    def _published(self) -> None:
+        """This caller changed the board: other callers' groups can no longer prove a drop."""
+        self.shared.changed_by(self)
+
+    def note_change_by_another_caller(self) -> None:
+        """Another caller changed the board while this caller's group is open."""
+        self._changed_by_others = True
 
     @staticmethod
     def _identity_for(board: Board) -> LiveBoardIdentity:
@@ -149,6 +225,7 @@ class PcbTransactionLifecycleService:
         self._active_identity = None
         self._pre_state_digest = None
         self._connection_epoch = None
+        self._changed_by_others = False
         self._receipts.clear()
         self._pending_verifications.clear()
         self._recovery_required = False
@@ -172,7 +249,7 @@ class PcbTransactionLifecycleService:
         if self._active_identity is not None:
             self._last_evidence = self._terminal_evidence("recovery_required")
 
-    def _mark_receipts_recovered(self, succeeded: bool) -> None:
+    def _mark_receipts_recovered(self, succeeded: bool | None) -> None:
         self._receipts[:] = [
             replace(
                 receipt,
@@ -181,10 +258,20 @@ class PcbTransactionLifecycleService:
                 state_divergence_detected=(
                     False if succeeded else receipt.state_divergence_detected
                 ),
-                final_state_verified=succeeded,
+                final_state_verified=bool(succeeded),
             )
             for receipt in self._receipts
         ]
+
+    def _restored_after_drop(self, board: Board) -> bool | None:
+        """Whether the board is back to its state at begin; None when that can't be compared.
+
+        Other callers' edits since begin are on the board too, so the whole board can only be
+        compared when nobody else changed it.
+        """
+        if self._changed_by_others:
+            return None
+        return self._state_digest(board) == self._pre_state_digest
 
     def _drop_for_abort(self, board: Board) -> bool:
         """Drop the active commit on the verified board and prove pre-state equivalence."""
@@ -196,16 +283,24 @@ class PcbTransactionLifecycleService:
         if not callable(command):
             return False
         commit_handle = self._commit_handle
-        self.run_mutation("pcb_drop_commit", lambda: command(commit_handle))
+        try:
+            self.run_mutation("pcb_drop_commit", lambda: command(commit_handle))
+        finally:
+            self._published()
         fresh_board = self.get_board()
         self._assert_connection_epoch()
         self._assert_same_board(fresh_board)
-        restored = self._state_digest(fresh_board) == self._pre_state_digest
+        restored = self._restored_after_drop(fresh_board)
         self._commit_handle = None
         self._mark_receipts_recovered(restored)
-        if restored:
+        if restored is not False:
             self._last_evidence = self._terminal_evidence("aborted")
             self._clear_active()
+            # Another caller's save may have written this group's staged edits; the failed
+            # mutation stays the reported error, so a failed save here adds nothing to it.
+            if restored is None:
+                with suppress(Exception):
+                    self._save_board_file("Discarding the transaction", fresh_board)
             return True
         self._recovery_required = True
         self._last_evidence = self._terminal_evidence("recovery_required")
@@ -293,6 +388,7 @@ class PcbTransactionLifecycleService:
                 self._active_identity = identity
                 self._pre_state_digest = pre_state_digest
                 self._connection_epoch = connection_epoch
+                self._changed_by_others = False
                 self._receipts.clear()
                 self._pending_verifications.clear()
                 self._recovery_required = False
@@ -329,18 +425,31 @@ class PcbTransactionLifecycleService:
         self._recovery_required = True
         self._last_evidence = self._terminal_evidence("recovery_required")
 
-    def _verify_published_mutations(self, board: Board) -> None:
-        """Verify all staged mutations against the live board after native commit publication."""
+    def _verify_published_mutations(self, board: Board) -> tuple[list[str], list[str]]:
+        """Verify all staged mutations against the live board after native commit publication.
+
+        Returns what the re-read states about verified mutations, and the known differences.
+        """
+        notes: list[str] = []
+        differences: list[str] = []
         for pending in self._pending_verifications:
             try:
                 verified = pending.verify(board)
+            except PostconditionMismatchError as exc:
+                differences.append(str(exc))
+                self._receipts[:] = [
+                    replace(receipt, state_divergence_detected=True)
+                    if receipt.mutation_id == pending.mutation_id
+                    else receipt
+                    for receipt in self._receipts
+                ]
+                continue
             except Exception as exc:
                 self._mark_published_verification_failure(mutation_id=pending.mutation_id)
                 raise RuntimeError(
                     f"Native-live commit was published as one KiCad undo step, but "
                     f"{pending.operation} live postcondition verification could not complete. "
-                    "Use KiCad Undo once to restore the operation, then reset or reselect the "
-                    "project before continuing."
+                    + _RECOVERY_STEP
                 ) from exc
             if not verified:
                 self._mark_published_verification_failure(
@@ -348,19 +457,24 @@ class PcbTransactionLifecycleService:
                 )
                 raise RuntimeError(
                     f"Native-live commit was published as one KiCad undo step, but "
-                    f"{pending.operation} live postcondition verification failed. "
-                    "Use KiCad Undo once to restore the operation, then reset or reselect the "
-                    "project before continuing."
+                    f"{pending.operation} live postcondition verification failed. " + _RECOVERY_STEP
                 )
+            if isinstance(verified, str):
+                notes.append(verified)
             self._receipts[:] = [
                 replace(receipt, final_state_verified=True)
                 if receipt.mutation_id == pending.mutation_id
                 else receipt
                 for receipt in self._receipts
             ]
+        return notes, differences
 
-    def push(self) -> str:
-        """Publish one native undo unit, then re-read every staged mutation before success."""
+    def push(self, *, save_to_file: bool = True) -> str:
+        """Publish one native undo unit, then re-read every staged mutation before success.
+
+        The published board is saved to its file before success unless the caller owns its own
+        authorized save step (``save_to_file=False``).
+        """
         with self._lock:
             if self._recovery_required:
                 raise ToolFailedError(_AMBIGUOUS_TRANSACTION_MESSAGE)
@@ -388,6 +502,8 @@ class PcbTransactionLifecycleService:
                 except AmbiguousMutationError:
                     self._mark_control_ambiguity()
                     raise
+                finally:
+                    self._published()
                 self._commit_handle = None
                 try:
                     fresh_board = self.get_board()
@@ -397,19 +513,32 @@ class PcbTransactionLifecycleService:
                     self._mark_published_verification_failure()
                     raise RuntimeError(
                         "Native-live commit was published as one KiCad undo step, but the live "
-                        "board could not be re-read safely. Use KiCad Undo once to restore the "
-                        "operation, then reset or reselect the project before continuing."
+                        "board could not be re-read safely. " + _RECOVERY_STEP
                     ) from exc
-                self._verify_published_mutations(fresh_board)
+                notes, differences = self._verify_published_mutations(fresh_board)
                 self._state_digest(fresh_board)
                 self._last_evidence = self._terminal_evidence("committed")
                 self._clear_active()
-                return "Transaction group committed successfully."
+                if save_to_file:
+                    self._save_board_file("The committed transaction", fresh_board)
+                if differences:
+                    raise PublishedMismatchError(
+                        "Transaction group committed"
+                        + (" and saved to the board file" if save_to_file else "")
+                        + ", but "
+                        + "; ".join(differences)
+                        + ". The board stays as it is unless you change it."
+                    )
+                return "Transaction group committed successfully." + "".join(
+                    f" {note}." for note in notes
+                )
             except self.connection_errors as exc:
                 raise ToolFailedError(f"Failed to commit transaction: {exc}") from exc
 
     def drop(self) -> str:
-        """Discard the active transaction and prove the pre-operation state was restored."""
+        """Discard this caller's transaction and, when nobody else changed the board since it
+        began, prove the pre-operation state was restored. When others did, the board file is
+        saved so it matches what KiCad holds."""
         with self._lock:
             if self._recovery_required:
                 raise ToolFailedError(_AMBIGUOUS_TRANSACTION_MESSAGE)
@@ -432,13 +561,15 @@ class PcbTransactionLifecycleService:
                 except AmbiguousMutationError:
                     self._mark_control_ambiguity()
                     raise
+                finally:
+                    self._published()
                 fresh_board = self.get_board()
                 self._assert_connection_epoch()
                 self._assert_same_board(fresh_board)
-                restored = self._state_digest(fresh_board) == self._pre_state_digest
+                restored = self._restored_after_drop(fresh_board)
                 self._commit_handle = None
                 self._mark_receipts_recovered(restored)
-                if not restored:
+                if restored is False:
                     self._recovery_required = True
                     self._last_evidence = self._terminal_evidence("recovery_required")
                     raise RuntimeError(
@@ -447,6 +578,15 @@ class PcbTransactionLifecycleService:
                     )
                 self._last_evidence = self._terminal_evidence("dropped")
                 self._clear_active()
+                if restored is None:
+                    # KiCad applies some staged edits to its board at once, and another
+                    # caller's save may have written them; saving now puts the file back in step.
+                    self._save_board_file("Discarding the transaction", fresh_board)
+                    return (
+                        "Transaction group discarded: KiCad dropped its staged changes. Other "
+                        "sessions changed the board while it was open, so the whole board was "
+                        "not compared with its state at pcb_begin_commit."
+                    )
                 return "Transaction group discarded successfully."
             except self.connection_errors as exc:
                 raise ToolFailedError(f"Failed to discard transaction: {exc}") from exc
@@ -479,6 +619,26 @@ class PcbTransactionLifecycleService:
             self._recovery_required = True
             self._last_evidence = self._terminal_evidence("recovery_required")
 
+    def _save_board_file(self, operation: str, board: Board) -> None:
+        """Write a published live edit through to the board file, so the file stays the truth.
+
+        KiCad holds live edits only in its editor until it saves; a stopped or crashed editor
+        would otherwise lose them.
+        """
+        save = getattr(board, "save", None)
+        if not callable(save):
+            raise ToolFailedError(
+                f"{operation} changed the board in KiCad, but this KiCad cannot save the board "
+                "file through IPC, so the change is not on disk."
+            )
+        try:
+            self.run_mutation("pcb_save", save)
+        except Exception as exc:
+            raise ToolFailedError(
+                f"{operation} changed the board in KiCad, but KiCad did not save it to the "
+                f"board file: {exc}"
+            ) from exc
+
     def _verify_immediate_mutation[T](
         self,
         *,
@@ -490,6 +650,8 @@ class PcbTransactionLifecycleService:
         fresh_board = self.get_board()
         try:
             verified = verifier(fresh_board, result)
+        except PostconditionMismatchError:
+            raise
         except Exception as exc:
             raise RuntimeError(
                 f"{operation} completed but live postcondition verification could not complete."
@@ -580,6 +742,7 @@ class PcbTransactionLifecycleService:
             try:
                 result = self.run_mutation(operation, lambda: command(board))
             except AmbiguousMutationError:
+                self._published()
                 if active:
                     self._abort_after_mutation_failure(
                         board=board,
@@ -589,6 +752,7 @@ class PcbTransactionLifecycleService:
                     )
                 raise
             except Exception:
+                self._published()
                 if active:
                     self._abort_after_mutation_failure(
                         board=board,
@@ -597,25 +761,41 @@ class PcbTransactionLifecycleService:
                         execution_state="failed",
                     )
                 raise
+            # Staged edits to tracks, vias and other non-footprint items change KiCad's board
+            # at once, so every mutation counts as a change for the other callers.
+            self._published()
 
-            if verifier is None:
-                return result
-            if active:
+            if active and verifier is not None:
                 return self._stage_mutation_verification(
                     mutation_id=mutation_id,
                     operation=operation,
                     result=result,
                     verifier=verifier,
                 )
-            return self._verify_immediate_mutation(
-                operation=operation, result=result, verifier=verifier
-            )
+            if verifier is not None:
+                try:
+                    result = self._verify_immediate_mutation(
+                        operation=operation, result=result, verifier=verifier
+                    )
+                except PostconditionMismatchError as exc:
+                    self._save_board_file(operation, board)
+                    raise PublishedMismatchError(
+                        f"{operation} was applied and saved to the board file, but {exc}. "
+                        "The board stays as it is unless you change it."
+                    ) from None
+            self._save_board_file(operation, board)
+            return result
 
     def revert(self) -> str:
-        """Revert the board to its last saved state when supported by KiCad."""
+        """Revert the board to its last saved state when supported by KiCad.
+
+        Reloading the file drops every open KiCad commit, so revert waits until no caller has
+        a group open.
+        """
         with self._lock:
             if self._recovery_required:
                 raise ToolFailedError(_AMBIGUOUS_TRANSACTION_MESSAGE)
+            refuse_reload_with_open_groups(self.shared, self, "Reverting the board")
             try:
                 board = self.get_board()
                 command = getattr(board, "revert", None)
@@ -631,6 +811,84 @@ class PcbTransactionLifecycleService:
                 )
             except self.connection_errors as exc:
                 raise ToolFailedError(f"Failed to revert board: {exc}") from exc
+
+    def end_own_group(self) -> str:
+        """End this caller's edit group for kicad_set_project; other callers' groups stay open.
+
+        A commit KiCad may still hold for this caller is dropped by client name. KiCad checks
+        no commit id on a drop, so this also works when an IPC failure lost the handle.
+        Returns what happened, or "" when the caller had nothing open.
+        """
+        with self._lock:
+            if self._commit_handle is None and not self._recovery_required:
+                self._clear_active()
+                return ""
+            handle = self._commit_handle
+            changed_by_others = self._changed_by_others
+            try:
+                if handle is None:
+                    from kipy.common_types import Commit  # noqa: PLC0415
+                    from kipy.proto.common.types import KIID  # noqa: PLC0415
+
+                    handle = Commit(KIID())
+                board = self.get_board()
+                command = getattr(board, "drop_commit", None)
+                if not callable(command):
+                    raise RuntimeError("this KiCad cannot drop a commit over IPC")
+                lost = handle
+                self.run_mutation("pcb_drop_commit", lambda: command(lost))
+            except Exception as exc:  # noqa: BLE001 - KiCad's answer is the report
+                self._clear_active()
+                self._last_evidence = None
+                return (
+                    " This session's recovery state was cleared; dropping its KiCad commit "
+                    f"returned: {exc}"
+                )
+            self._published()
+            self._clear_active()
+            self._last_evidence = None
+            note = " This session's open KiCad commit was dropped with its staged changes."
+            if changed_by_others:
+                # As in drop(): another caller's save may have written this group's staged edits.
+                try:
+                    self._save_board_file("Dropping the commit", self.get_board())
+                except Exception as exc:  # noqa: BLE001
+                    note += f" Saving the board file afterwards failed: {exc}"
+            return note
+
+
+_RELOAD_CONSEQUENCE = "reloads the board file, which would drop {whose} staged changes"
+
+
+def _session_names(callers: list[str]) -> str:
+    names = [f"session {caller}" if caller else "the default session" for caller in callers]
+    text = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    return text[:1].upper() + text[1:]
+
+
+def refuse_reload_with_open_groups(
+    shared: SharedBoard,
+    owner: PcbTransactionLifecycleService | None,
+    action: str,
+    consequence: str = _RELOAD_CONSEQUENCE,
+) -> None:
+    """Refuse ``action`` while any caller has a KiCad commit open, because of ``consequence``
+    for that commit (by default: the action reloads the board file and drops its changes)."""
+    own, others = shared.open_groups(owner)
+    if own:
+        raise ToolValidationError(
+            "Your KiCad commit is open (pcb_begin_commit). Push it with pcb_push_commit or drop "
+            f"it with pcb_drop_commit first. {action} "
+            f"{consequence.format(whose="the commit's")}. Nothing was changed."
+        )
+    if others:
+        one = len(others) == 1
+        raise ToolValidationError(
+            f"{_session_names(others)} {'has' if one else 'have'} a KiCad commit open on this "
+            f"board. {action} {consequence.format(whose='its' if one else 'their')}. Nothing was "
+            "changed; try again once "
+            f"{'it pushes or drops its commit' if one else 'they push or drop their commits'}."
+        )
 
 
 def _reloaded_contents(board: Board) -> str:

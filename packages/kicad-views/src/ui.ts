@@ -1,7 +1,7 @@
 // Small DOM helpers and the views' shared style. No framework: the views are tables,
 // toolbars and one viewer element.
 
-import { SAY_WAITING_AFTER_MS, type Bridge } from "./bridge";
+import { projectArgs, SAY_WAITING_AFTER_MS, type Bridge } from "./bridge";
 
 export const STYLE = `
 :root {
@@ -171,7 +171,7 @@ export function followRevisions(
             try {
                 const answer = await bridge.callData<{ revision: number; changed: boolean }>(
                     "view_wait_revision",
-                    { ...project, since: getShown(), timeout_s: 25 },
+                    { ...projectArgs(project), since: getShown(), timeout_s: 25 },
                     { watch: true },
                 );
                 if (!stopped && answer.changed && answer.revision > getShown()) await onChange(answer.revision);

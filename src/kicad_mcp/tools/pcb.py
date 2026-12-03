@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -34,7 +33,7 @@ from mcp.server.mcpserver import MCPServer as FastMCP
 from pydantic import Field
 
 from ..config import get_config
-from ..connection import KiCadConnectionError, get_board
+from ..connection import KiCadConnectionError, get_board, get_board_to_edit
 from ..errors import ToolFailedError
 from ..file_formats import GENERATED_SEXPR_DIALECT_VERSION, upgrade_generated_file
 from ..library_resolution import footprint_file as _footprint_file
@@ -88,14 +87,17 @@ from ..pcb.footprint_transform import (
 )
 from ..pcb.groups_inspection import PcbGroupsInspectionService
 from ..pcb.live_edit_runtime import (
+    board_lock,
     execute_live_board_mutation,
     get_live_edit_service,
+    refuse_board_reload,
 )
 from ..pcb.origin_management import PcbOriginService
 from ..pcb.pad_mapping import pad_references, reference_of
 from ..pcb.session_inspection import PcbSessionInspectionService
 from ..pcb.stackup_management import PcbStackupManagementService
 from ..pcb.title_block_management import PcbTitleBlockService
+from ..pcb.transaction_lifecycle import PostconditionMismatchError
 from ..utils.cache import clear_ttl_cache
 from ..utils.impedance import TraceType, copper_thickness_mm, trace_impedance
 from ..utils.layers import CANONICAL_LAYER_NAMES, resolve_layer, resolve_layer_name
@@ -131,6 +133,8 @@ from .board_file import (
     _parse_board_footprint_blocks,
     _placement_boxes_overlap,
     _validate_board_text,
+    board_item_net,
+    board_net_names,
 )
 from .export_support import _run_cli, _run_cli_variants
 from .metadata import headless_compatible, requires_kicad_running
@@ -138,7 +142,6 @@ from .schematic import _iter_child_sheet_paths, _symbol_property_values, parse_s
 from .schematic_transfer import _parse_netlist_text as _parse_netlist_text
 
 logger = structlog.get_logger(__name__)
-_BOARD_FILE_WRITE_LOCK = threading.RLock()
 _KeepoutRegion = Annotated[list[float], Field(min_length=4, max_length=4)]
 BOARD_FILE_VERSION = GENERATED_SEXPR_DIALECT_VERSION
 _DIAGNOSTICS_HEADER = "Diagnostics:"
@@ -147,7 +150,6 @@ _MANUAL_BOARD_RELOAD_MESSAGE = "The PCB file was updated. Reload it manually in 
 _NOT_CONFIGURED_LABEL = "(not configured)"
 _UNKNOWN_LABEL = "(unknown)"
 _NONE_LABEL = "(none)"
-_NET_NUMBER_PATTERN = r"\(net\s+(\d+)\)"
 _PCB_BLOCKS_STATE_FILENAME = "pcb_blocks.json"
 STRING_PATTERN = r'"((?:\\.|[^"\\])*)"'
 FLOAT_PATTERN = r"-?\d+(?:\.\d+)?"
@@ -242,41 +244,71 @@ def _net_name(item: object) -> str:
     return str(getattr(getattr(item, "net", None), "name", ""))
 
 
-def _verify_created_track(board: Board, created: Iterable[object], expected: Track) -> bool:
+def _net_outcome(kind: str, actual: object, expected: object, assigned: list[str] | None) -> str:
+    """What the re-read says about ``actual``'s net; a mismatch when another net was requested.
+
+    KiCad connects new items on Push: an item inside a zone or touching a pad takes that
+    copper's net, even when another one was requested. The net KiCad gave it goes into
+    ``assigned``.
+    """
+    requested = _net_name(expected)
+    held = _net_name(actual)
+    stated = f"on net {held}" if held else "with no net"
+    if requested and held != requested:
+        raise PostconditionMismatchError(
+            f"the {kind.lower()} is {stated}, not the requested {requested}: KiCad gives a new "
+            "item the net of the copper it connects to"
+        )
+    if assigned is not None:
+        assigned.append(held)
+    return f"{kind} {stated}"
+
+
+def _net_note(assigned: list[str]) -> str:
+    if not assigned:
+        return ""
+    return f" on net {assigned[-1]}" if assigned[-1] else " with no net"
+
+
+def _verify_created_track(
+    board: Board, created: Iterable[object], expected: Track, assigned: list[str] | None = None
+) -> bool | str:
     reloaded = _reload_created_items(board, created)
     if len(reloaded) != 1:
         return False
     actual = cast(Any, reloaded[0])
     try:
-        return (
+        same = (
             _coord_nm(actual.start, "x") == _coord_nm(expected.start, "x")
             and _coord_nm(actual.start, "y") == _coord_nm(expected.start, "y")
             and _coord_nm(actual.end, "x") == _coord_nm(expected.end, "x")
             and _coord_nm(actual.end, "y") == _coord_nm(expected.end, "y")
             and int(actual.layer) == int(expected.layer)
             and int(actual.width) == int(expected.width)
-            and _net_name(actual) == _net_name(expected)
         )
     except (AttributeError, TypeError, ValueError):
         return False
+    return same and _net_outcome("Track", actual, expected, assigned)
 
 
-def _verify_created_via(board: Board, created: Iterable[object], expected: Via) -> bool:
+def _verify_created_via(
+    board: Board, created: Iterable[object], expected: Via, assigned: list[str] | None = None
+) -> bool | str:
     reloaded = _reload_created_items(board, created)
     if len(reloaded) != 1:
         return False
     actual = cast(Any, reloaded[0])
     try:
-        return (
+        same = (
             _coord_nm(actual.position, "x") == _coord_nm(expected.position, "x")
             and _coord_nm(actual.position, "y") == _coord_nm(expected.position, "y")
             and int(actual.diameter) == int(expected.diameter)
             and int(actual.drill_diameter) == int(expected.drill_diameter)
             and int(actual.type) == int(expected.type)
-            and _net_name(actual) == _net_name(expected)
         )
     except (AttributeError, TypeError, ValueError):
         return False
+    return same and _net_outcome("Via", actual, expected, assigned)
 
 
 def _verify_deleted_items(board: Board, item_ids: tuple[object, ...]) -> bool:
@@ -1035,7 +1067,7 @@ def _find_footprint_on_board(board: object, reference: str) -> _FootprintLike | 
 
 
 def _find_footprint_by_reference(reference: str) -> _FootprintLike | None:
-    return _find_footprint_on_board(get_board(), reference)
+    return _find_footprint_on_board(get_board_to_edit(), reference)
 
 
 def _verify_footprint_transform(
@@ -1139,17 +1171,24 @@ def run_auto_refill_zones() -> str:
 
 
 def _transactional_board_write(mutator: Callable[[str], str]) -> str:
-    with _BOARD_FILE_WRITE_LOCK:
+    # The same lock as every live edit and save: a live edit saved between this read and the
+    # write below would otherwise be written over.
+    with board_lock():
         board_file = _get_pcb_file_for_sync()
         # An open KiCad holds the board: the edit starts from what it holds and KiCad reloads
         # the result, so the two never disagree (pcb/live_file_sync.py).
         open_board = live_file_sync.open_board_for(board_file)
         if open_board is not None:
-            live_file_sync.refuse_during_open_commit(_native_live_transaction_active())
+            refuse_board_reload("This file-level edit")
         base = open_board.text() if open_board is not None else board_file.read_text("utf-8")
         current = _normalize_board_content(base)
         updated = mutator(current)
         _validate_board_text(updated)
+        if open_board is None and board_file.read_text("utf-8") != base:
+            raise ToolFailedError(
+                "The board file changed while this edit was being prepared (another program "
+                "wrote it). Nothing was written; run the edit again on the current file."
+            )
         temp_path: Path | None = None
         try:
             with NamedTemporaryFile(
@@ -1325,10 +1364,10 @@ def _board_file_nets(content: str) -> dict[str, str]:
     for match in re.finditer(rf"(?m)^\s*\(net\s+(\d+)\s+{STRING_PATTERN}\)", content):
         if match.group(2):
             nets[match.group(1)] = match.group(2)
-    for footprint in _parse_board_footprint_blocks(content).values():
-        for net_name in cast(list[str], footprint.get("net_names", [])):
-            if net_name and net_name not in nets.values():
-                nets[str(len(nets) + 1)] = net_name
+    # KiCad 10 has no numbered table: its nets are named on pads and copper items.
+    for net_name in board_net_names(content):
+        if net_name not in nets.values():
+            nets[str(len(nets) + 1)] = net_name
     return nets
 
 
@@ -1340,7 +1379,7 @@ def _board_file_segments(content: str) -> list[dict[str, object]]:
         end = re.search(rf"\(end\s+({FLOAT_PATTERN})\s+({FLOAT_PATTERN})\)", block)
         layer = re.search(r'\(layer\s+"([^"]+)"\)', block)
         width = re.search(rf"\(width\s+({FLOAT_PATTERN})\)", block)
-        net = re.search(_NET_NUMBER_PATTERN, block)
+        net = board_item_net(block, net_names)
         segments.append(
             {
                 "index": index,
@@ -1348,9 +1387,7 @@ def _board_file_segments(content: str) -> list[dict[str, object]]:
                 "end": (float(end.group(1)), float(end.group(2))) if end else None,
                 "layer": layer.group(1) if layer else _UNKNOWN_LABEL,
                 "width_mm": float(width.group(1)) if width else None,
-                "net": net_names.get(net.group(1), f"net-{net.group(1)}")
-                if net is not None
-                else _NONE_LABEL,
+                "net": net if net is not None else _NONE_LABEL,
             }
         )
     return segments
@@ -1368,7 +1405,7 @@ def _board_file_vias(content: str) -> list[dict[str, object]]:
         size = re.search(rf"\(size\s+({FLOAT_PATTERN})\)", block)
         drill = re.search(rf"\(drill\s+({FLOAT_PATTERN})\)", block)
         layers = _LAYERS_BLOCK_RE.search(block)
-        net = re.search(_NET_NUMBER_PATTERN, block)
+        net = board_item_net(block, net_names)
         via_type_match = re.match(r"\(via\s+([A-Za-z_-]+)", block.strip())
         via_type = via_type_match.group(1) if via_type_match is not None else "through"
         vias.append(
@@ -1380,9 +1417,7 @@ def _board_file_vias(content: str) -> list[dict[str, object]]:
                 "diameter_mm": float(size.group(1)) if size else None,
                 "drill_mm": float(drill.group(1)) if drill else None,
                 "layers": _quoted_values(layers.group(1)) if layers else [],
-                "net": net_names.get(net.group(1), f"net-{net.group(1)}")
-                if net is not None
-                else _NONE_LABEL,
+                "net": net if net is not None else _NONE_LABEL,
                 "type": via_type,
             }
         )
@@ -1395,7 +1430,7 @@ def _board_file_zones(content: str) -> list[dict[str, object]]:
     for index, block in enumerate(_iter_blocks(content, "zone"), start=1):
         name = re.search(rf"\(name\s+{STRING_PATTERN}\)", block)
         net_name = re.search(rf"\(net_name\s+{STRING_PATTERN}\)", block)
-        net = re.search(_NET_NUMBER_PATTERN, block)
+        net = board_item_net(block, net_names)
         layer = re.search(rf"\(layer\s+{STRING_PATTERN}\)", block)
         layers_match = _LAYERS_BLOCK_RE.search(block)
         layers = _quoted_values(layers_match.group(1)) if layers_match else []
@@ -1404,7 +1439,7 @@ def _board_file_zones(content: str) -> list[dict[str, object]]:
         if net_name is not None:
             zone_net = net_name.group(1)
         elif net is not None:
-            zone_net = net_names.get(net.group(1), f"net-{net.group(1)}")
+            zone_net = net
         else:
             zone_net = _NONE_LABEL
         zones.append(
@@ -1991,131 +2026,12 @@ def _strategy_board_positions(
     return positions
 
 
-def _placement_net_weight(net_name: str) -> float:
-    normalized = net_name.upper()
-    if not normalized or normalized in {"NC", "NO_CONNECT", "N/C"}:
-        return 0.0
-    if normalized in {"GND", "GNDA", "GNDD", "VCC", "VDD", "VSS"} or normalized.startswith(
-        ("+", "-")
-    ):
-        return 3.0
-    if normalized.endswith(("_P", "_N", "+", "-")):
-        return 5.0
-    return 1.0
-
-
-def _placement_nets_from_footprints(
-    footprints: dict[str, dict[str, Any]],
-) -> list[PlacementNet]:
-    refs_by_net: dict[str, set[str]] = {}
-    for reference, entry in footprints.items():
-        pad_nets = cast(dict[str, str], entry.get("pad_nets", {}))
-        for net_name in pad_nets.values():
-            if net_name:
-                refs_by_net.setdefault(net_name, set()).add(reference)
-    return [
-        PlacementNet(
-            name=net_name,
-            refs=sorted(refs),
-            weight=_placement_net_weight(net_name),
-        )
-        for net_name, refs in sorted(refs_by_net.items())
-        if len(refs) >= 2 and _placement_net_weight(net_name) > 0.0
-    ]
-
-
 def _decoupling_rule_for_value(value: str, fallback_max_distance_mm: float) -> dict[str, object]:
     normalized = value.strip().lower().replace(" ", "")
     for key, rule in DECOUPLING_RULES.items():
         if normalized == key.lower():
             return dict(rule)
     return {"max_dist_mm": fallback_max_distance_mm, "prefer_side": "same"}
-
-
-def _auto_place_force_directed_board_file(
-    *,
-    grid_mm: float = 1.0,
-    max_seconds: float = 0.0,
-) -> str:
-    from .validation import _format_placement_score, _placement_analysis
-
-    board_file = _get_pcb_file_for_sync()
-    board_content = _normalize_board_content(
-        board_file.read_text(encoding="utf-8", errors="ignore")
-    )
-    footprints = _parse_board_footprint_blocks(board_content)
-    movable = [
-        (reference, entry)
-        for reference, entry in sorted(footprints.items())
-        if entry["x_mm"] is not None and entry["y_mm"] is not None
-    ]
-    if len(movable) < 2:
-        return "Auto-placement skipped: fewer than two placed footprints."
-
-    # Capture placement score before auto-placement for before/after comparison.
-    before_analysis, _ = _placement_analysis()
-    score_before = before_analysis.score if before_analysis is not None else None
-
-    x_min, y_min, x_max, y_max = _board_frame_mm(board_content, footprints)
-    components = [
-        PlacementComponent(
-            ref=reference,
-            x=float(entry["x_mm"]),
-            y=float(entry["y_mm"]),
-            w=float(entry["width_mm"]),
-            h=float(entry["height_mm"]),
-            fixed=False,
-        )
-        for reference, entry in movable
-    ]
-    nets = _placement_nets_from_footprints(footprints)
-    if not nets:
-        return "Auto-placement skipped: no multi-footprint named nets were found."
-
-    stats: dict[str, object] = {}
-    result = force_directed_placement(
-        components,
-        nets,
-        ForceDirectedConfig(
-            iterations=300,
-            k_spring=0.4,
-            k_repel=80.0,
-            board_w=max(1.0, x_max - x_min),
-            board_h=max(1.0, y_max - y_min),
-            seed=42,
-            grid_mm=grid_mm,
-            max_seconds=max_seconds,
-        ),
-        stats=stats,
-    )
-    replacements: dict[str, str] = {}
-    for placed in result:
-        entry = footprints[placed.ref]
-        replacements[placed.ref] = _replace_root_at(
-            str(entry["block"]),
-            x_mm=placed.x,
-            y_mm=placed.y,
-            rotation=int(entry["rotation"]),
-        )
-    _transactional_board_write(lambda current: _replace_board_blocks(current, replacements, []))
-    convergence = (
-        f"converged after {stats.get('iterations_run')} iterations"
-        if stats.get("converged")
-        else f"stopped after {stats.get('iterations_run')} iterations (iteration ceiling)"
-    )
-
-    # Capture placement score after auto-placement for before/after evidence.
-    after_analysis, _ = _placement_analysis()
-    score_lines = ""
-    if after_analysis is not None:
-        after_analysis.score_before = score_before
-        score_lines = "\n\n" + _format_placement_score(after_analysis)
-
-    return (
-        "Force-directed auto-placement completed after PCB sync: "
-        f"{len(replacements)} footprint(s), {len(nets)} weighted net(s); {convergence}."
-        + score_lines
-    )
 
 
 def _mounting_hole_block(
@@ -3232,14 +3148,15 @@ def _register_track_authoring_tools(mcp: FastMCP) -> None:
         track.width = mm_to_nm(payload.width_mm)
         if payload.net_name:
             track.net = _find_net(payload.net_name)
+        assigned: list[str] = []
         execute_live_board_mutation(
             "pcb_add_track",
             lambda board: list(board.create_items([track])),
-            verifier=lambda board, created: _verify_created_track(board, created, track),
+            verifier=lambda board, created: _verify_created_track(board, created, track, assigned),
         )
         if _native_live_transaction_active():
             return _staged_message("Track")
-        return "Track added successfully."
+        return f"Track added successfully{_net_note(assigned)}."
 
     @mcp.tool()
     @requires_kicad_running
@@ -3353,14 +3270,15 @@ def _register_standard_via_tools(mcp: FastMCP) -> None:
             _configure_layer_via(via, from_layer=from_layer, to_layer=to_layer)
         if payload.net_name:
             via.net = _find_net(payload.net_name)
+        assigned: list[str] = []
         execute_live_board_mutation(
             "pcb_add_via",
             lambda board: list(board.create_items([via])),
-            verifier=lambda board, created: _verify_created_via(board, created, via),
+            verifier=lambda board, created: _verify_created_via(board, created, via, assigned),
         )
         if _native_live_transaction_active():
             return _staged_message("Via")
-        return "Via added successfully."
+        return f"Via added successfully{_net_note(assigned)}."
 
 
 def _register_blind_via_tools(mcp: FastMCP) -> None:
@@ -3773,17 +3691,6 @@ def _register_board_state_tools(mcp: FastMCP) -> None:
     """Register the board state tools."""
 
     @mcp.tool()
-    def pcb_save() -> str:
-        """Save the active board."""
-
-        def _save() -> None:
-            save = cast(Callable[[], None], get_board().save)
-            save()
-
-        _run_queued_ipc_mutation("pcb_save", _save)
-        return "Board saved."
-
-    @mcp.tool()
     def pcb_refill_zones() -> str:
         """Refill all copper zones."""
         _run_queued_ipc_mutation(
@@ -4113,7 +4020,6 @@ def _format_pcb_sync_report(
     payload: SyncPcbFromSchematicInput,
     net_note: str,
     force_note: str,
-    auto_place_note: str,
     reload_note: str,
 ) -> str:
     lines = [
@@ -4146,8 +4052,6 @@ def _format_pcb_sync_report(
         lines.append(net_note)
     if force_note:
         lines.append(force_note)
-    if auto_place_note:
-        lines.append(auto_place_note)
     if reload_note:
         lines.append(reload_note)
     return "\n".join(lines)
@@ -4226,21 +4130,17 @@ def _apply_pcb_sync_changes(
     payload: SyncPcbFromSchematicInput,
     additions: list[str],
     replacements: dict[str, str],
-) -> tuple[str, str]:
+) -> str:
     if not (additions or replacements):
-        return "", ""
+        return ""
     _transactional_board_write(
         lambda current: _replace_board_blocks(current, replacements, additions)
     )
-    auto_place_note = (
-        _auto_place_force_directed_board_file(grid_mm=1.0) if payload.auto_place else ""
-    )
-    reload_note = (
+    return (
         _reload_board_after_file_sync()
         if payload.allow_open_board
         else _MANUAL_BOARD_RELOAD_MESSAGE
     )
-    return auto_place_note, reload_note
 
 
 def _register_schematic_sync_tools(mcp: FastMCP) -> None:
@@ -4258,13 +4158,13 @@ def _register_schematic_sync_tools(mcp: FastMCP) -> None:
         use_net_names: bool = True,
         replace_mismatched: bool = False,
         force: bool = False,
-        auto_place: bool = True,
     ) -> str:
         """Sync missing PCB footprints from schematic footprint assignments.
 
         This is a file-based operation intended for initial board bring-up. It adds
         missing footprint instances to the `.kicad_pcb` file using schematic
         references, values, rotations, and assigned `Library:Footprint` names.
+        Only added footprints are placed; footprints already on the board never move.
         When `replace_mismatched=True`, existing footprints with the same
         reference but the wrong footprint name are replaced in place.
         """
@@ -4278,7 +4178,6 @@ def _register_schematic_sync_tools(mcp: FastMCP) -> None:
             use_net_names=use_net_names,
             replace_mismatched=replace_mismatched,
             force=force,
-            auto_place=auto_place,
         )
         components, force_note = _validate_pcb_sync_preconditions(payload)
 
@@ -4297,7 +4196,7 @@ def _register_schematic_sync_tools(mcp: FastMCP) -> None:
         if not additions and not mismatches:
             return "The PCB already contains all schematic footprint assignments."
 
-        auto_place_note, reload_note = _apply_pcb_sync_changes(payload, additions, replacements)
+        reload_note = _apply_pcb_sync_changes(payload, additions, replacements)
 
         return _format_pcb_sync_report(
             components=components,
@@ -4309,7 +4208,6 @@ def _register_schematic_sync_tools(mcp: FastMCP) -> None:
             payload=payload,
             net_note=net_note,
             force_note=force_note,
-            auto_place_note=auto_place_note,
             reload_note=reload_note,
         )
 
@@ -4821,7 +4719,7 @@ def _register_keepout_zone_tools(mcp: FastMCP) -> None:
         zone = Zone()
         zone.type = ZoneType.ZT_RULE_AREA
         zone.name = payload.name
-        board = get_board()
+        board = get_board_to_edit()
         copper_layers = [
             layer for layer in board.get_enabled_layers() if "_Cu" in BoardLayer.Name(layer)
         ]
@@ -5263,13 +5161,7 @@ def _register_teardrop_tools(mcp: FastMCP) -> None:
             width_ratio=width_ratio,
             max_count=max_count,
         )
-        if not _board_is_open():
-            raise ToolFailedError(
-                "Teardrop generation requires an active PCB opened through KiCad IPC. "
-                "Open the board in KiCad and rerun this tool."
-            )
-
-        board = get_board()
+        board = get_board_to_edit()
         pads = cast(list[_PadLike], board_pads(board))
         tracks = cast(list[Track], board_tracks(board))
         zones = _collect_teardrop_zones(

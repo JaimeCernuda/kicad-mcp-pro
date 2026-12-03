@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..errors import ToolFailedError
-from ..models.export import ExportNetlistInput
+from ..models.export import ExportNetlistInput, NetlistFormat
 
 type GetSchFile = Callable[[], Path]
 type EnsureOutputDir = Callable[[str | None], Path]
@@ -24,7 +24,7 @@ class ExportNetlistService:
     active_variant_args: ActiveVariantArgs
     run_cli_variants: RunCliVariants
 
-    def export(self, format_name: str = "kicad") -> str:
+    def export(self, format_name: NetlistFormat = "kicad") -> str:
         """Export one supported schematic netlist format."""
         payload = ExportNetlistInput(format=format_name)
         sch_file = self.get_sch_file()

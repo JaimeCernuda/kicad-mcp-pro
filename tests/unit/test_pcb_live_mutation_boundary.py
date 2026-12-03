@@ -8,7 +8,6 @@ import pytest
 from kicad_mcp.pcb.live_edit_runtime import (
     REVIEWED_LIVE_MUTATIONS,
     execute_live_board_mutation,
-    reset_live_edit_service,
 )
 
 EXPECTED_REVIEWED = {
@@ -23,7 +22,6 @@ EXPECTED_REVIEWED = {
     "pcb_set_board_outline",
     "pcb_add_text",
     "pcb_delete_items",
-    "pcb_save",
     "pcb_refill_zones",
     "pcb_move_footprint",
     "pcb_set_footprint_layer",
@@ -107,7 +105,7 @@ def test_non_participating_runtime_operation_is_rejected_before_side_effect(
         run_mutation=lambda _operation, command: command(),
         connection_errors=(OSError,),
     )
-    monkeypatch.setattr(live_edit_runtime, "_SERVICE", service)
+    monkeypatch.setattr(live_edit_runtime, "get_live_edit_service", lambda: service)
     assert service.begin().startswith("Transaction group started.")
     effects: list[str] = []
 
@@ -120,4 +118,3 @@ def test_non_participating_runtime_operation_is_rejected_before_side_effect(
 
     assert effects == []
     assert service.drop() == "Transaction group discarded successfully."
-    reset_live_edit_service()

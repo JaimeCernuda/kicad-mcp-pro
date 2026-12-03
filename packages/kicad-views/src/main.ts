@@ -57,7 +57,8 @@ async function main(): Promise<void> {
     }
     const structured = (bridge.toolResult?.structuredContent ?? {}) as Record<string, unknown>;
     const args = { ...((structured.arguments as Record<string, unknown>) ?? {}), ...bridge.toolInput };
-    if (name !== "checks") void bridge.requestFullscreen();
+    // A host that moves the view to a fullscreen frame removes this one: load only once settled.
+    if (name !== "checks") await bridge.requestFullscreen();
     // A data call still unanswered after a few seconds shows in the view's status line.
     // The line goes back to what it said once the call answers, unless the view wrote it since.
     let before: { text: string; kind: string | undefined; shown: string } | null = null;

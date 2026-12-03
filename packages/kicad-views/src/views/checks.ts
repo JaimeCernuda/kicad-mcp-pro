@@ -1,6 +1,6 @@
 // The checks view (KV13): DRC and ERC violations grouped by rule; selecting one reports it.
 
-import { textOf, textResult, type Bridge } from "../bridge";
+import { projectArgs, textOf, textResult, type Bridge } from "../bridge";
 import { button, Frame, h } from "../ui";
 
 interface Violation {
@@ -76,7 +76,7 @@ export async function checksView(bridge: Bridge, root: HTMLElement, project: Rec
     };
 
     const load = async (run: boolean) => {
-        data = await bridge.callData<ChecksData>("view_data_checks", { ...project, kind, run });
+        data = await bridge.callData<ChecksData>("view_data_checks", { ...projectArgs(project), kind, run });
         selected = -1;
         render();
         bridge.report("revision", data.revision, `The checks view ran against revision ${data.revision}.`);

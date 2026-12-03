@@ -12,6 +12,7 @@ import structlog
 from kipy.board import Board
 from kipy.kicad import KiCad
 
+from .caller import current_caller
 from .config import get_config
 from .errors import KiCadBoardNotOpenError, KiCadMcpError, KiCadNotRunningError
 from .kicad.session import KiCadSession
@@ -32,7 +33,7 @@ _IPC_LOCK = threading.Lock()
 
 
 class _OneRequestAtATime:
-    """Build kipy clients whose requests go to KiCad one at a time.
+    """Build kipy clients whose requests go to KiCad one at a time, each as its caller.
 
     KiCad's IPC API is one request/reply socket. Tool calls running at once (a client that
     moves 21 footprints in parallel) shared it, and replies were cancelled ("Error
@@ -40,6 +41,9 @@ class _OneRequestAtATime:
     the factory declares, so ``__init__`` carries kipy's own signature (a factory without
     ``socket_path`` silently connected to KiCad's default socket instead), and ``KiCad`` is
     looked up when a client is built, so it can be replaced.
+
+    KiCad keeps one commit per client name, so each request names its caller: one agent's
+    edits never land in, or end, another agent's edit group.
     """
 
     def __new__(cls, *args: object, **kwargs: object) -> KiCad:  # type: ignore[misc]
@@ -47,9 +51,12 @@ class _OneRequestAtATime:
         client = getattr(kicad, "_client", None)
         send = getattr(client, "send", None)
         if send is not None:
+            base_name = str(getattr(client, "_client_name", "kicad-mcp"))
 
             def serialized(command: object, response_type: object) -> object:
+                caller = current_caller()
                 with _IPC_LOCK:
+                    client._client_name = f"{base_name}/{caller}" if caller else base_name  # type: ignore[union-attr]
                     return send(command, response_type)
 
             client.send = serialized  # type: ignore[union-attr]
@@ -106,13 +113,8 @@ def _ensure_instance() -> bool:
 
 
 def get_kicad() -> KiCad:
-    """Return a thread-safe KiCad IPC connection."""
-    try:
-        return _get_kicad()
-    except KiCadConnectionError:
-        if not _ensure_instance():
-            raise
-        return _get_kicad()
+    """Return a thread-safe connection to a KiCad that is already running."""
+    return _get_kicad()
 
 
 def _get_kicad() -> KiCad:
@@ -128,7 +130,15 @@ def _get_kicad() -> KiCad:
 
 
 def get_board() -> Board:
-    """Return the active board from KiCad, starting KiCad when the server may."""
+    """Return the board of a KiCad that is already running; never starts KiCad.
+
+    Reads and checks use this, and fall back to the board file when no KiCad has it open.
+    """
+    return _get_board()
+
+
+def get_board_to_edit() -> Board:
+    """Return the board for a live edit, starting KiCad when the server may."""
     try:
         return _get_board()
     except KiCadConnectionError:

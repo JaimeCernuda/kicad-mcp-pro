@@ -540,9 +540,6 @@ class KiCadMCPConfig(BaseSettings):
                 if path is not None:
                     assert_within(project_root, path)
 
-        if self.workspace_root is None:
-            return
-        root = self.workspace_root.resolve()
         for path in (
             self.project_dir,
             self.project_file,
@@ -551,7 +548,18 @@ class KiCadMCPConfig(BaseSettings):
             self.output_dir,
         ):
             if path is not None:
-                assert_within(root, path.resolve())
+                self._assert_in_workspace_root(path)
+
+    def _assert_in_workspace_root(self, path: Path) -> None:
+        """The one write boundary: a configured workspace root, when there is one.
+
+        Without ``KICAD_MCP_WORKSPACE_ROOT`` the server fences nothing itself; where it
+        may write is the host's sandbox to decide. The project folder is not a boundary
+        for the output folder ``kicad_set_project`` accepted, so a folder set there is
+        never refused later by the exports that write to it.
+        """
+        if self.workspace_root is not None:
+            assert_within(self.workspace_root.resolve(), path.resolve())
 
     @property
     def project_root(self) -> Path:
@@ -573,7 +581,7 @@ class KiCadMCPConfig(BaseSettings):
     def ensure_output_dir(self, subdir: str | None = None) -> Path:
         """Create and return the output directory."""
         base = (self.output_dir or (self.project_root / "output")).resolve()
-        assert_within(self.workspace, base)
+        self._assert_in_workspace_root(base)
         target = base
         if subdir:
             candidate = relative_subpath(subdir)
@@ -582,7 +590,6 @@ class KiCadMCPConfig(BaseSettings):
                 target.relative_to(base)
             except ValueError as exc:
                 raise ValueError("The requested output directory escapes the output root.") from exc
-            assert_within(self.workspace, target)
         target.mkdir(parents=True, exist_ok=True)
         return target
 

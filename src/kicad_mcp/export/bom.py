@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..errors import ToolFailedError
-from ..models.export import ExportBOMInput
+from ..models.export import BomFormat, ExportBOMInput
 
 type GetSchFile = Callable[[], Path]
 type EnsureOutputDir = Callable[[], Path]
@@ -43,7 +43,7 @@ class ExportBomService:
     project_schematic_files: ProjectSchematicFiles
     schematic_component_rows: SchematicComponentRows
 
-    def export(self, format: str = "csv", variant_name: str | None = None) -> str:
+    def export(self, format: BomFormat = "csv", variant_name: str | None = None) -> str:
         """Export a BOM while preserving consolidation and CLI fallback behavior."""
         payload = ExportBOMInput(format=format)
         sch_file = self.get_sch_file()

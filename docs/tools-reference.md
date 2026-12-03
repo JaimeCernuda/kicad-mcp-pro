@@ -93,14 +93,16 @@ Generated schematics should run these checks before PCB transfer:
 - `sch_route_wire_between_pins()` routes around symbol bodies with A*/Z-route fallback.
 - `schematic_connectivity_gate()` verifies the resulting schematic connectivity.
 
-`pcb_sync_from_schematic(force=False, auto_place=True)` now runs the pre-sync gate by
+`pcb_sync_from_schematic(force=False)` now runs the pre-sync gate by
 default. Use `force=True` only for debugging known-bad intermediate states.
 
 `pcb_sync_from_schematic()` is a file-based bring-up operation that adds missing
 footprint instances to the `.kicad_pcb` using schematic references, values,
-rotations, and assigned `Library:Footprint` names. Placement is controlled by
-`origin_x_mm` and `origin_y_mm` (default `20.0`), `grid_mm` (default `2.54`), and
-`auto_place` (default `True`). `replace_mismatched=True` replaces an existing
+rotations, and assigned `Library:Footprint` names. It places only the footprints it
+adds, clear of the ones already on the board, and never moves existing footprints;
+new placement starts at `origin_x_mm` and `origin_y_mm` (default `20.0`) on
+`grid_mm` (default `2.54`). Re-lay out the board explicitly with
+`pcb_auto_place_force_directed()` or `pcb_auto_place_by_schematic()`. `replace_mismatched=True` replaces an existing
 footprint whose reference no longer matches its assigned footprint name;
 `use_net_names` (default `True`) transfers schematic net names onto pads. It
 blocks a dirty schematic transfer unless `force=True`, and refuses an
@@ -110,7 +112,7 @@ unexpectedly open board unless `allow_open_board=True`.
 
 The default agent layout loop is:
 
-- `pcb_sync_from_schematic(auto_place=True)` to transfer and place footprints.
+- `pcb_sync_from_schematic()` to transfer and place new footprints.
 - `pcb_place_decoupling_caps()` to apply common 100n/1u/10u proximity rules.
 - `route_export_dsn()`, `route_autoroute_freerouting()`, and `route_import_ses()` for autorouting.
 - `check_power_integrity()` for lightweight PDN mesh voltage-drop screening.
@@ -159,7 +161,7 @@ Built-in prompt helpers for the critic/fixer loop:
 
 Machine-maintained catalog. Refresh with `pnpm run docs:tools`.
 
-Total public tools: 413.
+Total public tools: 412.
 
 | Tool | Profile(s) | Read-Only | Destructive | Open-World | Idempotent | Headless | Requires KiCad Running | Summary |
 |---|---|---:|---:|---:|---:|---:|---:|---|
@@ -365,7 +367,6 @@ Total public tools: 413.
 | `pcb_revert` | agent_full, build, builder, expert, full, high_speed, pcb, pcb_layout, pcb_only, power | no | yes | no | no | no | yes | Revert the board to the last saved state, discarding all unsaved changes. |
 | `pcb_route_corner_style_gate` | agent_full, analysis, builder, critic, expert, full, high_speed, manufacturing, manufacturing_release, pcb, pcb_layout, power, release_manager, schematic, schematic_authoring | no | yes | no | no | yes | no | Check whether routed tracks still contain non-professional 90-degree corners. |
 | `pcb_route_trace` | agent_full, builder, expert, full, high_speed, pcb, pcb_layout, pcb_only, power | no | yes | no | no | no | yes | Legacy single straight segment alias; no routing, collision avoidance, or DRC. |
-| `pcb_save` | agent_full, builder, expert, full, high_speed, pcb, pcb_layout, pcb_only, power | no | no | no | yes | no | no | Save the active board. This KiCad MCP Pro tool supports production EDA automation workflows for MCP clients. |
 | `pcb_score_placement` | agent_full, analysis, builder, critic, expert, full, high_speed, manufacturing, manufacturing_release, pcb, pcb_layout, power, release_manager, schematic, schematic_authoring | no | no | no | no | yes | no | Score PCB placement quality and explain both hard failures and softer warnings. |
 | `pcb_set_board_outline` | agent_full, builder, expert, full, high_speed, pcb, pcb_layout, pcb_only, power | no | yes | no | yes | no | no | Draw a rectangular board outline on Edge.Cuts. This KiCad MCP Pro tool supports production EDA automation workflows f... |
 | `pcb_set_board_outline_shape` | agent_full, builder, expert, full, high_speed, pcb, pcb_layout, pcb_only, power | no | yes | no | yes | no | yes | Draw a closed board outline on Edge.Cuts from points, with optional arcs. |
@@ -781,7 +782,6 @@ Total public tools: 413.
 - `pcb_revert`: profiles=agent_full, build, builder, expert, full, high_speed, pcb, pcb_layout, pcb_only, power; readOnly=no; destructive=yes; openWorld=no; idempotent=no; headless=no; requiresKiCadRunning=yes.
 - `pcb_route_corner_style_gate`: profiles=agent_full, analysis, builder, critic, expert, full, high_speed, manufacturing, manufacturing_release, pcb, pcb_layout, power, release_manager, schematic, schematic_authoring; readOnly=no; destructive=yes; openWorld=no; idempotent=no; headless=yes; requiresKiCadRunning=no.
 - `pcb_route_trace`: profiles=agent_full, builder, expert, full, high_speed, pcb, pcb_layout, pcb_only, power; readOnly=no; destructive=yes; openWorld=no; idempotent=no; headless=no; requiresKiCadRunning=yes.
-- `pcb_save`: profiles=agent_full, builder, expert, full, high_speed, pcb, pcb_layout, pcb_only, power; readOnly=no; destructive=no; openWorld=no; idempotent=yes; headless=no; requiresKiCadRunning=no.
 - `pcb_score_placement`: profiles=agent_full, analysis, builder, critic, expert, full, high_speed, manufacturing, manufacturing_release, pcb, pcb_layout, power, release_manager, schematic, schematic_authoring; readOnly=no; destructive=no; openWorld=no; idempotent=no; headless=yes; requiresKiCadRunning=no.
 - `pcb_set_board_outline`: profiles=agent_full, builder, expert, full, high_speed, pcb, pcb_layout, pcb_only, power; readOnly=no; destructive=yes; openWorld=no; idempotent=yes; headless=no; requiresKiCadRunning=no.
 - `pcb_set_board_outline_shape`: profiles=agent_full, builder, expert, full, high_speed, pcb, pcb_layout, pcb_only, power; readOnly=no; destructive=yes; openWorld=no; idempotent=yes; headless=no; requiresKiCadRunning=yes.
